@@ -8761,6 +8761,20 @@ def probar_whatsapp():
     resultado = ejecutar_cobranza_diaria(modo_prueba=True)
     return resultado
 
+@app.route("/api/cron/cobranza-whatsapp", methods=["GET", "POST"])
+def cron_cobranza_whatsapp():
+    token_recibido = request.headers.get("X-Cron-Token") or request.args.get("token")
+    token_esperado = os.environ.get("CRON_SECRET")
+
+    if not token_esperado or token_recibido != token_esperado:
+        return {"error": "No autorizado"}, 401
+
+    resultado = ejecutar_cobranza_diaria(
+        actualizar_mora_fn=actualizar_mora_credito,
+        modo_prueba=False
+    )
+    return resultado, 200
+
 @app.route('/actualizar_llamada/<int:llamada_id>', methods=['POST'])
 def actualizar_llamada(llamada_id):
     llamada = LlamadaCliente.query.get_or_404(llamada_id)
