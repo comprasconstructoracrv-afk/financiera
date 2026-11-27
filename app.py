@@ -8761,19 +8761,30 @@ def probar_whatsapp():
     resultado = ejecutar_cobranza_diaria(modo_prueba=True)
     return resultado
 
-@app.route("/api/cron/cobranza-whatsapp", methods=["GET", "POST"])
+import threading
+
+@app.route('/api/cron/cobranza-whatsapp', methods=['POST'])
 def cron_cobranza_whatsapp():
-    token_recibido = request.headers.get("X-Cron-Token") or request.args.get("token")
-    token_esperado = os.environ.get("CRON_SECRET")
-
+    token_recibido = request.headers.get('X-Cron-Token', '')
+    token_esperado = os.environ.get('CRON_SECRET', '')
     if not token_esperado or token_recibido != token_esperado:
-        return {"error": "No autorizado"}, 401
+        return jsonify({'error': 'No autorizado'}), 401
 
-    resultado = ejecutar_cobranza_diaria(
-        actualizar_mora_fn=actualizar_mora_credito,
-        modo_prueba=False
-    )
-    return resultado, 200
+    def tarea_cobranza_segundo_plano():
+        with app.app_context():
+            try:
+                resultado = ejecutar_cobranza_diaria(actualizar_mora_fn=actualizar_mora_credito)
+                print(f"[CRON WHATSAPP] Finalizado con exito: {resultado}", flush=True)
+            except Exception as e:
+                print(f"[CRON WHATSAPP] Error en ejecucion: {e}", flush=True)
+
+    hilo = threading.Thread(target=tarea_cobranza_segundo_plano, daemon=True)
+    hilo.start()
+
+    return jsonify({
+        'status': 'iniciado',
+        'mensaje': 'Cobranza WhatsApp ejecutandose en segundo plano'
+    }), 202
 
 @app.route('/actualizar_llamada/<int:llamada_id>', methods=['POST'])
 def actualizar_llamada(llamada_id):

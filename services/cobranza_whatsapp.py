@@ -30,6 +30,101 @@ def limpiar_telefono(prefijo, telefono):
     return f"{pref}{solo_digitos}"
 
 
+def registrar_en_chatwoot(telefono_digitos, nombre_cliente, texto_mensaje):
+    """
+    Busca o crea el contacto en Chatwoot y registra el mensaje enviado
+    en su conversación para que las asesoras vean el historial completo.
+    Si faltan variables de Chatwoot, omite silenciosamente sin afectar el cobro.
+    """
+    base_url = (os.environ.get("CHATWOOT_URL") or "").rstrip("/")
+    account_id = os.environ.get("CHATWOOT_ACCOUNT_ID")
+    inbox_id = os.environ.get("CHATWOOT_INBOX_ID")
+    api_token = os.environ.get("CHATWOOT_API_TOKEN")
+
+    if not all([base_url, account_id, inbox_id, api_token]):
+        return
+
+    headers = {
+        "api_access_token": api_token,
+        "Content-Type": "application/json"
+    }
+    telefono_e164 = f"+{telefono_digitos}"
+
+    try:
+        # 1. Buscar contacto por teléfono
+        url_search = f"{base_url}/api/v1/accounts/{account_id}/contacts/search"
+        resp_search = requests.get(url_search, headers=headers, params={"q": telefono_digitos}, timeout=10)
+        contact_id = None
+        if resp_search.status_code == 200:
+            payload_list = resp_search.json().get("payload", [])
+            if payload_list:
+                contact_id = payload_list[0].get("id")
+
+        # 2. Si no existe, crear el contacto
+        if not contact_id:
+            url_contacts = f"{base_url}/api/v1/accounts/{account_id}/contacts"
+            resp_create = requests.post(
+                url_contacts,
+                headers=headers,
+                json={
+                    "inbox_id": int(inbox_id),
+                    "name": nombre_cliente or telefono_e164,
+                    "phone_number": telefono_e164
+                },
+                timeout=10
+            )
+            if resp_create.status_code in (200, 201):
+                contact_id = resp_create.json().get("payload", {}).get("contact", {}).get("id")
+
+        if not contact_id:
+            return
+
+        # 3. Buscar conversación abierta/existente del contacto en esa bandeja
+        url_conv_list = f"{base_url}/api/v1/accounts/{account_id}/contacts/{contact_id}/conversations"
+        resp_convs = requests.get(url_conv_list, headers=headers, timeout=10)
+        conversation_id = None
+        if resp_convs.status_code == 200:
+            for conv in resp_convs.json().get("payload", []):
+                if str(conv.get("inbox_id")) == str(inbox_id):
+                    conversation_id = conv.get("id")
+                    break
+
+        # 4. Si no tiene conversación previa, crear una nueva
+        if not conversation_id:
+            url_new_conv = f"{base_url}/api/v1/accounts/{account_id}/conversations"
+            resp_new_conv = requests.post(
+                url_new_conv,
+                headers=headers,
+                json={
+                    "source_id": telefono_digitos,
+                    "inbox_id": int(inbox_id),
+                    "contact_id": contact_id
+                },
+                timeout=10
+            )
+            if resp_new_conv.status_code in (200, 201):
+                conversation_id = resp_new_conv.json().get("id")
+
+        if not conversation_id:
+            return
+
+        # 5. Registrar el texto como nota privada informativa para las asesoras
+        # (evita que Chatwoot intente reenviarlo duplicado a Meta)
+        url_msg = f"{base_url}/api/v1/accounts/{account_id}/conversations/{conversation_id}/messages"
+        requests.post(
+            url_msg,
+            headers=headers,
+            json={
+                "content": f"🤖 [Cobranza Automática WhatsApp]\n{texto_mensaje}",
+                "message_type": "outgoing",
+                "private": True
+            },
+            timeout=10
+        )
+    except Exception as e:
+        print(f"[CHATWOOT SYNC] No se pudo registrar mensaje para {telefono_digitos}: {e}", flush=True)
+
+
 def enviar_plantilla_meta(telefono, nombre_plantilla, parametros_texto, modo_prueba=False):
     if modo_prueba:
         return True, f"[MODO PRUEBA] Plantilla: {nombre_plantilla} | Params: {parametros_texto}"
@@ -72,20 +167,29 @@ def enviar_plantilla_meta(telefono, nombre_plantilla, parametros_texto, modo_pru
 
 
 def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefono_override=None):
-    """
-    actualizar_mora_fn: función actualizar_mora_credito de app.py para liquidar la mora al día.
-    modo_prueba=True: No envía a Meta, solo simula y guarda como 'SIMULADO'.
-    telefono_override='57310...': Si se indica, envía todos los mensajes de prueba a ese número.
-    """
     hoy = hoy_colombia()
     fecha_objetivo_5d = hoy + timedelta(days=5)
     hace_7_dias = hoy - timedelta(days=7)
     resumen = {"preventivos": 0, "mora": 0, "omitidos": 0, "errores": 0, "detalles": []}
 
-    # 1. Actualizar la mora al día de hoy en todos los créditos activos antes de consultar
-    creditos_activos = Credito.query.filter(Credito.fecha_liquidacion.is_(None)).all()
-    if actualizar_mora_fn:
-        for cr in creditos_activos:
+    # 1. Filtrar solo créditos activos que tengan cuotas vencidas hoy para recalcular mora rápido
+    ids_creditos_en_mora = (
+        db.session.query(Cuota.credito_id)
+        .join(Credito, Cuota.credito_id == Credito.id)
+        .filter(
+            Credito.fecha_liquidacion.is_(None),
+            Cuota.estado.in_(["PENDIENTE", "EN MORA", "ABONO"]),
+            Cuota.saldo_pendiente > 0,
+            func.date(Cuota.fecha_pago) <= hoy
+        )
+        .distinct()
+        .all()
+    )
+    ids_mora = [row[0] for row in ids_creditos_en_mora]
+    creditos_en_mora = Credito.query.filter(Credito.id.in_(ids_mora)).all() if ids_mora else []
+
+    if actualizar_mora_fn and creditos_en_mora:
+        for cr in creditos_en_mora:
             actualizar_mora_fn(cr)
         db.session.commit()
 
@@ -105,17 +209,7 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
     )
 
     for cuota, credito in cuotas_preventivas:
-        tiene_mora = (
-            db.session.query(Cuota.id)
-            .filter(
-                Cuota.credito_id == credito.id,
-                Cuota.estado.in_(["PENDIENTE", "EN MORA", "ABONO"]),
-                Cuota.saldo_pendiente > 0,
-                func.date(Cuota.fecha_pago) <= hoy
-            )
-            .first()
-        )
-        if tiene_mora:
+        if credito.id in ids_mora:
             continue
 
         ya_enviado = NotificacionWhatsApp.query.filter(
@@ -134,10 +228,11 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
             continue
 
         fecha_str = cuota.fecha_pago.strftime("%d/%m/%Y")
+        valor_cuota_fmt = formatear_cop(cuota.saldo_pendiente)
         params = [
-            credito.cliente,                          # {{1}} Nombre cliente
-            formatear_cop(cuota.saldo_pendiente),     # {{2}} Valor cuota
-            fecha_str                                 # {{3}} Fecha de pago cuota
+            credito.cliente,      # {{1}} Nombre cliente
+            valor_cuota_fmt,      # {{2}} Valor cuota
+            fecha_str             # {{3}} Fecha de pago cuota
         ]
         ok, resp = enviar_plantilla_meta(
             telefono, "mrecordatorio_5dias_preventivo_cuota", params, modo_prueba=modo_prueba
@@ -146,6 +241,12 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
         estado = "SIMULADO" if modo_prueba else ("ENVIADO" if ok else "ERROR")
         if ok:
             resumen["preventivos"] += 1
+            if not modo_prueba:
+                texto_cw = (
+                    f"Recordatorio preventivo (5 días): Cuota #{cuota.numero} "
+                    f"por ${valor_cuota_fmt} con vencimiento el {fecha_str}."
+                )
+                registrar_en_chatwoot(telefono, credito.cliente, texto_cw)
         else:
             resumen["errores"] += 1
 
@@ -160,12 +261,13 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
             respuesta_meta=resp
         )
         db.session.add(registro)
+        db.session.commit()
         resumen["detalles"].append(f"PREVENTIVO | {credito.cliente} ({telefono}) -> {estado}")
 
     # ---------------------------------------------------------
     # 3. CARTERA CRÍTICA (CLIENTES EN MORA - 1 VEZ POR SEMANA)
     # ---------------------------------------------------------
-    for credito in creditos_activos:
+    for credito in creditos_en_mora:
         cuotas_exigibles_hoy = []
         for c in credito.cuotas_rel:
             fecha_c = c.fecha_pago.date() if isinstance(c.fecha_pago, datetime) else c.fecha_pago
@@ -197,13 +299,17 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
         deuda_total_fecha = round(cuota_pendiente_total + mora_total, 2)
         pagare_str = str(credito.numero_pagare or credito.id)
 
+        cartera_fmt = formatear_cop(cuota_pendiente_total)
+        mora_fmt = formatear_cop(mora_total)
+        total_fmt = formatear_cop(deuda_total_fecha)
+
         params = [
-            credito.cliente,                          # {{1}} Nombre cliente
-            pagare_str,                               # {{3}} Número de pagaré
-            formatear_cop(cuota_pendiente_total),     # {{4}} Cartera vencida
-            formatear_cop(mora_total),                # {{5}} Mora causada
-            formatear_cop(deuda_total_fecha),          # {{6}} Total deuda
-            str(cuotas_vencidas)                      # {{2}} Número de cuotas vencidas
+            credito.cliente,          # {{1}} Nombre cliente
+            pagare_str,               # {{3}} Número de pagaré
+            cartera_fmt,              # {{4}} Cartera vencida
+            mora_fmt,                 # {{5}} Mora causada
+            total_fmt,                # {{6}} Total deuda
+            str(cuotas_vencidas)      # {{2}} Número de cuotas vencidas
         ]
         ok, resp = enviar_plantilla_meta(
             telefono, "mnotificacion_cartera_critica_juridico", params, modo_prueba=modo_prueba
@@ -212,6 +318,12 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
         estado = "SIMULADO" if modo_prueba else ("ENVIADO" if ok else "ERROR")
         if ok:
             resumen["mora"] += 1
+            if not modo_prueba:
+                texto_cw = (
+                    f"Notificación de mora (Pagaré {pagare_str}): {cuotas_vencidas} cuota(s) vencida(s). "
+                    f"Capital/Cuota: ${cartera_fmt} | Mora: ${mora_fmt} | Total a la fecha: ${total_fmt}."
+                )
+                registrar_en_chatwoot(telefono, credito.cliente, texto_cw)
         else:
             resumen["errores"] += 1
 
@@ -226,7 +338,7 @@ def ejecutar_cobranza_diaria(actualizar_mora_fn=None, modo_prueba=False, telefon
             respuesta_meta=resp
         )
         db.session.add(registro)
+        db.session.commit()
         resumen["detalles"].append(f"MORA | {credito.cliente} ({telefono}) -> {estado}")
 
-    db.session.commit()
     return resumen
