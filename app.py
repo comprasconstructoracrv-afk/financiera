@@ -1,7 +1,7 @@
 import smtplib
 
 from flask import Flask, current_app, make_response, render_template, request, redirect, session, flash, url_for, send_file
-from models import db, Usuario, Credito, Cuota, Pago, ConfiguracionTasa, TasaPeriodo, Sede, TasaInteresVariable, InyeccionCapital, CambioTasaInteresCredito, AbonoCapital, LlamadaCliente
+from models import db, Usuario, Credito, Cuota, Pago, ConfiguracionTasa, TasaPeriodo, Sede, TasaInteresVariable, InyeccionCapital, CambioTasaInteresCredito, AbonoCapital, LlamadaCliente, NotificacionWhatsApp
 from datetime import datetime, date, timedelta
 import calendar
 import os
@@ -8752,6 +8752,14 @@ def registrar_llamada(credito_id):
     db.session.commit()
     flash('Gestión / llamada registrada con éxito.', 'success')
     return redirect(url_for('ver_gestion_llamadas', credito_id=credito_id))
+
+from services.cobranza_whatsapp import ejecutar_cobranza_diaria
+
+@app.route("/admin/probar-whatsapp")
+def probar_whatsapp():
+    # Primero prueba con modo_prueba=True para ver qué clientes detecta sin enviar nada real
+    resultado = ejecutar_cobranza_diaria(modo_prueba=True)
+    return resultado
 
 @app.route('/actualizar_llamada/<int:llamada_id>', methods=['POST'])
 def actualizar_llamada(llamada_id):

@@ -182,6 +182,25 @@ class LlamadaCliente(db.Model):
     resultado = db.Column(db.String(100), nullable=False)
     observacion_motivo = db.Column(db.Text, nullable=True)
 
+class NotificacionWhatsApp(db.Model):
+    __tablename__ = 'notificaciones_whatsapp'
+    __table_args__ = (
+        db.UniqueConstraint('credito_id', 'cuota_numero', 'tipo_alerta', 'fecha_envio', name='uq_notif_wsp_diaria'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    credito_id = db.Column(db.Integer, db.ForeignKey('credito.id'), nullable=False)
+    pagare_numero = db.Column(db.String(50), nullable=True)
+    cuota_numero = db.Column(db.Integer, default=0, nullable=False)
+    tipo_alerta = db.Column(db.String(30), nullable=False)  # 'PREVENTIVO_5D' o 'MORA_CRITICA'
+    telefono_destino = db.Column(db.String(30), nullable=False)
+    fecha_envio = db.Column(db.Date, nullable=False)
+    estado_envio = db.Column(db.String(20), nullable=False)  # 'ENVIADO', 'ERROR' o 'SIMULADO'
+    respuesta_meta = db.Column(db.Text, nullable=True)
+    creado_en = db.Column(db.DateTime, default=datetime.utcnow)
+
+    credito = db.relationship('Credito', backref=db.backref('notificaciones_whatsapp', lazy=True))
+
 class CambioTasaInteresCredito(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     credito_id = db.Column(db.Integer, db.ForeignKey('credito.id'), nullable=False)
