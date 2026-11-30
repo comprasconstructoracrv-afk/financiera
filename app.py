@@ -2880,11 +2880,16 @@ def ver_cuotas(credito_id):
         if hasattr(abono, 'cuota_id') and abono.cuota_id in abonos_por_cuota:
             abonos_por_cuota[abono.cuota_id].append(abono)
         else:
-            if cuotas_pendientes:
-                primera_cuota_pendiente = cuotas_pendientes[0]
-                abonos_por_cuota[primera_cuota_pendiente.id].append(abono)
-            elif cuotas:
-                abonos_por_cuota[cuotas[-1].id].append(abono)
+            fecha_abono = abono.fecha.date() if isinstance(abono.fecha, datetime) else abono.fecha
+            cuota_ubicada = next(
+                (
+                    c for c in cuotas
+                    if (c.fecha_pago.date() if isinstance(c.fecha_pago, datetime) else c.fecha_pago) >= fecha_abono
+                ),
+                cuotas[-1] if cuotas else None
+            )
+            if cuota_ubicada:
+                abonos_por_cuota[cuota_ubicada.id].append(abono)
 
     hoy = date.today()
 
@@ -3707,8 +3712,14 @@ def abono_capital(credito_id):
 
         cuota_referencia = Cuota.query.filter(
             Cuota.credito_id == credito.id,
-            Cuota.estado.in_(['PENDIENTE', 'EN MORA', 'ABONO'])
+            Cuota.fecha_pago >= fecha_pago_date
         ).order_by(Cuota.numero.asc()).first()
+
+        if not cuota_referencia:
+            cuota_referencia = Cuota.query.filter(
+                Cuota.credito_id == credito.id,
+                Cuota.estado.in_(['PENDIENTE', 'EN MORA', 'ABONO'])
+            ).order_by(Cuota.numero.asc()).first()
 
         if not cuota_referencia:
             db.session.rollback()
